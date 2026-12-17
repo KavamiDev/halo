@@ -1,9 +1,10 @@
 # Halo
 
-Petite app macOS de barre de menu qui **floute et assombrit tout l'écran sauf une zone autour de la souris**. Pratique contre les regards indiscrets : toi tu lis ce qui est sous ton curseur, les autres voient surtout du flou.
+Petite app macOS de barre de menu qui **assombrit tout l'écran sauf une zone autour de la souris**. Pratique contre les regards indiscrets : toi tu lis ce qui est sous ton curseur, le reste de l'écran est sombre et difficile à lire de loin ou de côté.
 
-- Zone nette qui suit la souris, avec un fondu progressif vers le flou
-- Réglages : rayon, largeur du fondu, assombrissement
+- Zone claire qui suit la souris, avec un fondu progressif vers le sombre
+- Très léger : 0 % de CPU au repos, quasiment aucun coût GPU
+- Réglages : rayon, largeur du fondu, niveau d'assombrissement
 - Raccourci global **⌃⌥H** (Ctrl + Option + H) pour activer / désactiver
 - Les clics passent à travers le voile, tout s'utilise normalement
 - 100 % local, aucune autorisation requise
@@ -23,7 +24,7 @@ L'app est compilée sur ton Mac, copiée dans `~/Applications/Halo.app` et lanc�
 ## Utilisation
 
 - **⌃⌥H** : activer / désactiver le voile
-- Icône de la barre de menu › **Réglages…** : rayon net, fondu, assombrissement (appliqués en direct, gardés entre deux lancements)
+- Icône de la barre de menu › **Réglages…** : rayon, fondu, assombrissement (appliqués en direct, gardés entre deux lancements)
 - Icône › **Quitter Halo**
 
 Pour la lancer à chaque démarrage : Réglages Système › Général › Ouverture › **Ouvrir à la connexion** › **+** › `Halo.app`.
@@ -44,7 +45,7 @@ git pull
 
 ## Limites
 
-Halo est un voile logiciel : il gêne la lecture à distance ou de côté, mais ne remplace pas un filtre de confidentialité physique. Le flou utilisé est celui de macOS, assez léger : monte l'assombrissement si tu veux plus de discrétion.
+Halo est un voile logiciel : il gêne la lecture à distance ou de côté, mais ne remplace pas un filtre de confidentialité physique. Monte l'assombrissement si tu veux plus de discrétion.
 
 ## Licence
 

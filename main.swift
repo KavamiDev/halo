@@ -1,4 +1,4 @@
-// Halo : floute tout l'écran sauf une zone autour de la souris.
+// Halo : assombrit tout l'écran sauf une zone autour de la souris.
 // App de barre de menu, réglages (rayon, fondu, assombrissement) dans le menu.
 
 import AppKit
@@ -19,14 +19,14 @@ final class Settings {
         get { CGFloat(value("radius", 200)) }
         set { d.set(Double(newValue), forKey: "radius") }
     }
-    /// Largeur du dégradé entre net et flou (points).
+    /// Largeur du dégradé entre la zone claire et la zone sombre (points).
     var fade: CGFloat {
         get { CGFloat(value("fade", 200)) }
         set { d.set(Double(newValue), forKey: "fade") }
     }
-    /// Assombrissement de la zone floue (0 à 1).
+    /// Assombrissement hors de la zone claire (0 à 1).
     var darkness: CGFloat {
-        get { CGFloat(value("darkness", 0.3)) }
+        get { CGFloat(value("darkness", 0.6)) }
         set { d.set(Double(newValue), forKey: "darkness") }
     }
     var enabled: Bool {
@@ -39,10 +39,15 @@ final class Settings {
 
 final class OverlayWindow: NSWindow {
     private let container = NSView()
-    private let blurView = NSVisualEffectView()
     private let dimView = NSView()
-    /// Masque : transparent au centre (net), opaque autour (flou).
-    private let mask = CAGradientLayer()
+    /// Masque : transparent autour de la souris (clair), opaque ailleurs (sombre).
+    /// Une petite image ronde en dégradé + 4 rectangles pleins autour d'elle :
+    /// les rectangles ne coûtent rien, et l'image ne fait que la taille du cercle.
+    private let maskRoot = CALayer()
+    private let circle = CALayer()
+    private let sides = (0..<4).map { _ in CALayer() }
+    private var outerRadius: CGFloat = 0
+    private var lastPoint = CGPoint(x: -1, y: -1)
     private let targetScreen: NSScreen
 
     init(screen: NSScreen) {
@@ -64,65 +69,88 @@ final class OverlayWindow: NSWindow {
         container.wantsLayer = true
         contentView = container
 
-        blurView.frame = bounds
-        blurView.autoresizingMask = [.width, .height]
-        blurView.blendingMode = .behindWindow
-        blurView.material = .fullScreenUI
-        blurView.state = .active
-        container.addSubview(blurView)
 
         dimView.frame = bounds
         dimView.autoresizingMask = [.width, .height]
         dimView.wantsLayer = true
         container.addSubview(dimView)
 
-        mask.type = .radial
-        mask.startPoint = CGPoint(x: 0.5, y: 0.5)
-        mask.endPoint = CGPoint(x: 1, y: 1)
-        container.layer?.mask = mask
+        maskRoot.frame = bounds
+        circle.contentsScale = screen.backingScaleFactor
+        maskRoot.addSublayer(circle)
+        for side in sides {
+            side.backgroundColor = NSColor.black.cgColor
+            maskRoot.addSublayer(side)
+        }
+        container.layer?.mask = maskRoot
 
         applySettings()
     }
 
-    /// Recalcule le dégradé après un changement de réglage.
+    /// Redessine le cercle en dégradé après un changement de réglage.
     func applySettings() {
         let s = Settings.shared
-        let size = targetScreen.frame.size
-        // Le masque doit couvrir tout l'écran quelle que soit la position de la souris.
-        let side = 2 * hypot(size.width, size.height) + 2 * (s.radius + s.fade)
-        let half = side / 2
-        let inner = min(s.radius / half, 0.999)
-        let outer = min((s.radius + s.fade) / half, 1)
+        outerRadius = ceil(s.radius + s.fade)
+        let scale = targetScreen.backingScaleFactor
+        let px = Int(outerRadius * 2 * scale)
+
+        // Image en niveaux d'alpha seulement (1 octet par pixel).
+        guard let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return }
+        let inner = Double(s.radius / outerRadius)
+        var alphas: [CGFloat] = [0, 0]
+        var locations: [CGFloat] = [0, CGFloat(inner)]
+        let steps = 12
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            alphas.append(CGFloat(t * t * (3 - 2 * t))) // fondu en S (smoothstep)
+            locations.append(CGFloat(inner + (1 - inner) * t))
+        }
+        let components: [CGFloat] = alphas.flatMap { [0, $0] } // (gris, alpha)
+        if let gradient = CGGradient(colorSpace: CGColorSpaceCreateDeviceGray(), colorComponents: components,
+                                     locations: locations, count: alphas.count) {
+            let c = CGPoint(x: px / 2, y: px / 2)
+            ctx.drawRadialGradient(gradient, startCenter: c, startRadius: 0, endCenter: c,
+                                   endRadius: CGFloat(px) / 2, options: [.drawsAfterEndLocation])
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        mask.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-        // Plusieurs étapes pour un fondu doux (courbe en S plutôt que linéaire).
-        var colors: [CGColor] = [NSColor.clear.cgColor]
-        var locations: [NSNumber] = [0, NSNumber(value: Double(inner))]
-        colors.append(NSColor.clear.cgColor)
-        let steps = 8
-        for i in 1...steps {
-            let t = Double(i) / Double(steps)
-            let eased = t * t * (3 - 2 * t) // smoothstep
-            colors.append(NSColor.black.withAlphaComponent(eased).cgColor)
-            locations.append(NSNumber(value: Double(inner) + (Double(outer) - Double(inner)) * t))
-        }
-        colors.append(NSColor.black.cgColor)
-        locations.append(1)
-        mask.colors = colors
-        mask.locations = locations
+        circle.contents = ctx.makeImage()
         dimView.layer?.backgroundColor = NSColor.black.withAlphaComponent(s.darkness).cgColor
+        CATransaction.commit()
+        lastPoint = CGPoint(x: -1, y: -1)
+    }
+
+    /// Place la zone nette sur la souris (coordonnées globales).
+    func follow(mouse global: NSPoint) {
+        // Arrondi au point près : évite les fines lignes entre le cercle et les rectangles.
+        let p = CGPoint(x: (global.x - targetScreen.frame.minX).rounded(),
+                        y: (global.y - targetScreen.frame.minY).rounded())
+        guard p != lastPoint else { return }
+        lastPoint = p
+        let r = outerRadius
+        let w = maskRoot.bounds.width, h = maskRoot.bounds.height
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        circle.frame = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
+        sides[0].frame = CGRect(x: -1, y: -1, width: max(p.x - r + 1, 0), height: h + 2)          // gauche
+        sides[1].frame = CGRect(x: p.x + r, y: -1, width: max(w - p.x - r + 1, 0), height: h + 2) // droite
+        sides[2].frame = CGRect(x: p.x - r, y: -1, width: 2 * r, height: max(p.y - r + 1, 0))     // bas
+        sides[3].frame = CGRect(x: p.x - r, y: p.y + r, width: 2 * r, height: max(h - p.y - r + 1, 0)) // haut
         CATransaction.commit()
     }
 
-    /// Place le centre net sur la souris (coordonnées globales).
-    func follow(mouse global: NSPoint) {
-        let p = CGPoint(x: global.x - targetScreen.frame.minX, y: global.y - targetScreen.frame.minY)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        mask.position = p
-        CATransaction.commit()
+    /// Image du masque, pour les tests (alpha au point donné, en coordonnées de la fenêtre).
+    func maskAlpha(at point: CGPoint) -> UInt8 {
+        var a: UInt8 = 0
+        guard let ctx = CGContext(data: &a, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                                  space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return 0 }
+        ctx.translateBy(x: -point.x, y: -point.y)
+        maskRoot.render(in: ctx)
+        return a
     }
 }
 
@@ -181,7 +209,8 @@ final class HotKey {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var windows: [OverlayWindow] = []
-    private var timer: Timer?
+    /// Écoute des mouvements de souris : rien ne tourne quand la souris est immobile.
+    private var monitors: [Any] = []
     private var toggleItem: NSMenuItem!
     private var hotKey: HotKey?
 
@@ -195,11 +224,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         hotKey = HotKey(keyCode: kVK_ANSI_H, modifiers: controlKey | optionKey) { [weak self] in self?.toggle() }
-
-        // Suit la souris à ~60 i/s, même quand le menu est ouvert.
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
 
         setEnabled(Settings.shared.enabled)
     }
@@ -237,13 +261,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let s = Settings.shared
         let px: (Double) -> String = { "\(Int($0)) pt" }
         let rows: [NSView] = [
-            SliderItem(title: "Rayon net", min: 40, max: 800, value: Double(s.radius), format: px) { [weak self] v in
+            SliderItem(title: "Rayon clair", min: 40, max: 800, value: Double(s.radius), format: px) { [weak self] v in
                 Settings.shared.radius = CGFloat(v); self?.refresh()
             },
             SliderItem(title: "Fondu", min: 0, max: 600, value: Double(s.fade), format: px) { [weak self] v in
                 Settings.shared.fade = CGFloat(v); self?.refresh()
             },
-            SliderItem(title: "Assombrissement", min: 0, max: 0.9, value: Double(s.darkness),
+            SliderItem(title: "Assombrissement", min: 0, max: 0.95, value: Double(s.darkness),
                        format: { "\(Int($0 * 100)) %" }) { [weak self] v in
                 Settings.shared.darkness = CGFloat(v); self?.refresh()
             },
@@ -272,10 +296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildWindows() {
-        windows.forEach { $0.orderOut(nil) }
+        let old = windows
         windows = NSScreen.screens.map { OverlayWindow(screen: $0) }
-        if Settings.shared.enabled { windows.forEach { $0.orderFrontRegardless() } }
         tick()
+        // Les nouvelles fenêtres s'affichent avant de retirer les anciennes : pas de trou.
+        if Settings.shared.enabled { windows.forEach { $0.orderFrontRegardless() } }
+        old.forEach { $0.orderOut(nil) }
     }
 
     @objc private func screensChanged() { buildWindows() }
@@ -287,15 +313,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windows.forEach { $0.follow(mouse: m) }
     }
 
+    private func startMonitoring() {
+        guard monitors.isEmpty else { return }
+        let moves: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        // Mouvements dans les autres apps...
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: moves, handler: { [weak self] _ in self?.tick() }) {
+            monitors.append(g)
+        }
+        // ... et dans les fenêtres de Halo (Réglages, menu).
+        if let l = NSEvent.addLocalMonitorForEvents(matching: moves, handler: { [weak self] e in self?.tick(); return e }) {
+            monitors.append(l)
+        }
+    }
+
+    private func stopMonitoring() {
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
+    }
+
     @objc private func toggle() { setEnabled(!Settings.shared.enabled) }
 
     private func setEnabled(_ on: Bool) {
         Settings.shared.enabled = on
         toggleItem.state = on ? .on : .off
         windows.forEach { on ? $0.orderFrontRegardless() : $0.orderOut(nil) }
+        on ? startMonitoring() : stopMonitoring()
+        tick()
         statusItem.button?.image = NSImage(systemSymbolName: on ? "circle.dashed.inset.filled" : "circle.dashed",
                                            accessibilityDescription: "Halo")
     }
+}
+
+// Autotest du masque : Halo --selftest (0 = clair, 255 = sombre).
+if CommandLine.arguments.contains("--selftest") {
+    _ = NSApplication.shared
+    let s = Settings.shared
+    let w = OverlayWindow(screen: NSScreen.screens[0])
+    let f = NSScreen.screens[0].frame
+    let c = CGPoint(x: f.midX.rounded(), y: f.midY.rounded())
+    w.follow(mouse: c)
+    let local = CGPoint(x: c.x - f.minX, y: c.y - f.minY)
+    let checks: [(String, CGPoint, ClosedRange<Int>)] = [
+        ("centre", local, 0...0),
+        ("bord zone nette", CGPoint(x: local.x + s.radius - 2, y: local.y), 0...5),
+        ("milieu du fondu", CGPoint(x: local.x + s.radius + s.fade / 2, y: local.y), 60...200),
+        ("fin du fondu", CGPoint(x: local.x + s.radius + s.fade + 1, y: local.y), 250...255),
+        ("coin du carré du cercle", CGPoint(x: local.x + s.radius + s.fade - 3, y: local.y + s.radius + s.fade - 3), 250...255),
+        ("gauche", CGPoint(x: 5, y: local.y), 255...255),
+        ("haut", CGPoint(x: local.x, y: f.height - 5), 255...255),
+        ("bas", CGPoint(x: local.x, y: 5), 255...255),
+        ("coin écran", CGPoint(x: f.width - 3, y: 3), 255...255),
+    ]
+    var ok = true
+    for (name, p, range) in checks {
+        let a = Int(w.maskAlpha(at: p))
+        let pass = range.contains(a)
+        ok = ok && pass
+        print("\(pass ? "OK " : "ERR") \(name): \(a)")
+    }
+    exit(ok ? 0 : 1)
 }
 
 let app = NSApplication.shared
